@@ -1,0 +1,431 @@
+---
+title: 'DVF Script 1 - PRÉPARATION DES DONNÉES DVF OPENDATA'
+author: '[Boris Mericskay](https://perso.univ-rennes2.fr/boris.mericskay) et [Florent
+  Demoraes](https://perso.univ-rennes2.fr/florent.demoraes), adapté par Charlotte Le Mogne'
+date: '02/07/2021  - Mise à jour 13/10/2025 - Adaptation le 19/10/2025'
+output:
+  html_document:
+    toc: yes
+    toc_float:
+      collapsed: yes
+      smooth_scroll: yes
+    number_sections: yes
+  word_document:
+    toc: yes
+    number_sections: yes
+  pdf_document:
+    toc: yes
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE) # parametrage = code integre au doc final
+```
+
+Le script a comme objectif de préparer les données DVF en opendata (apurement, filtrage, agrégation,...) avant de commencer les analyses.
+
+Plusieurs packages sont nécessaires :  
+  - `tidyverse` dédié à la manipulation de données ;  
+  - `data.table` pour tables volumineuses et agrégations avec performance accrue ;  
+  - `future.apply` pour paralléliser les traitements.  
+
+```{r loading package, error=FALSE, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(data.table)
+library(future.apply)
+```
+
+# Chargement du jeu de données
+
+Utilisation des données DVF géolocalisées 2014-2024 enrichies par Etalab fournies par Florent Demoraes. Les données sources peuvent être téléchargées à ces adresses :  
+
+<a href="https://www.data.gouv.fr/fr/datasets/5cc1b94a634f4165e96436c1/" target="_blank">Données 2020-2024 (data.gouv)</a>
+
+<a href="https://www.data.gouv.fr/fr/datasets/5cc1b94a634f4165e96436c1/" target="_blank">Données 2014-2019 (données d'archives)</a>
+
+Les données étudiées sont les mutations référencées dans les départements de Paris et de Petite couronne — Hauts-de-Seine, Seine-Saint-Denis et Val-de-Marne — entre le 1er janvier 2014 et le 31 décembre 2024. 
+
+
+## Préparation de l'import
+
+```{r preparation import}
+dir_Donnees <- "data/dvf/" # indiquer le chemin vers le dossier où se trouvent les données sources
+files_names <- list.files(path = dir_Donnees, pattern = "csv", full.names = TRUE) # liste des noms des fichiers sources
+list_select_dep <- c("75", "92", "93", "94") # liste des departements sélectionnés
+plan(multisession, workers = availableCores() - 1) # plan parallèle (utilise tous les cœurs disponibles du processeur - 1)
+```
+
+## Import des données
+```{r chargement dataset}
+DVF <- rbindlist(future_lapply(files_names, function(f) {
+  temp <- fread(
+    f,
+    select = c("id_mutation", 
+               "numero_disposition", 
+               "id_parcelle", 
+               "date_mutation",
+               "nature_mutation", 
+               "code_commune", 
+               "code_departement", 
+               "type_local",
+               "surface_reelle_bati",
+               "nombre_pieces_principales",
+               "valeur_fonciere",
+               "latitude", 
+               "longitude")
+  )
+  
+  # Filtrez et sélectionnez les enregistrements
+  temp <- temp[code_departement %in% list_select_dep]
+  
+  # renvoie le tableau
+  temp
+}))
+
+# vidange de la mémoire vive inutilisée
+plan(sequential)
+invisible(gc())
+```
+
+------------------------------------------------------------------------
+
+# Filtre et nettoyage des données
+
+## Etape1 -\> Sélection des mutations de type "Ventes" de "Maison" et "Appartement'
+
+```{r selection Maisons et Appartements}
+etape1 <- DVF %>% filter(nature_mutation == "Vente")
+etape1bis <- etape1 %>% filter(type_local == "Maison" | type_local == "Appartement")
+```
+
+## Etape2 -\> Sélection et renommage des variables
+
+```{r selection et renommage variable}
+etape2 <- etape1bis %>% select(id = id_mutation, 
+                               disposition = numero_disposition, 
+                               parcelle = id_parcelle, 
+                               date = date_mutation, 
+                               nature = nature_mutation, 
+                               codecommune = code_commune, 
+                               departement = code_departement, 
+                               type = type_local, 
+                               surface = surface_reelle_bati, 
+                               piece = nombre_pieces_principales, 
+                               prix = valeur_fonciere, 
+                               latitude, 
+                               longitude)
+```
+
+## Etape3 -\> Remplacement des cellules vides par des NA et suppression des NA
+
+```{r suppression des NA}
+etape2[etape2 == ""] <- NA
+etape3 <- etape2 %>% na.omit()
+```
+
+------------------------------------------------------------------------
+
+# Suppression des doublons et des mutations multiventes
+
+## Etape4 -\> Sélections des mutations simples
+
+### Regroupement des transactions selon id, surface et prix de vente
+
+```{r regroupement des transactions}
+# affichage nb de multiventes (lignes partageant le même id, le même prix et la même surface)
+table(duplicated(paste0(etape3$id, etape3$prix, etape3$surface))) # multiventes (TRUE) et ventes uniques (FALSE)
+
+# création tableau sans multiventes 
+unique <- etape3 %>% 
+  distinct(id, prix, surface) # si plusieurs lignes ont la même valeur pour id, prix et surface, seule la première occurrence est conservée
+
+#  création tableau nb de combinaisons uniques de prix et surface par id
+nbunique <- unique %>% 
+  group_by(id) %>% 
+  summarise(nb = n())
+```
+
+### Suppression des doublons et des mutations multiventes
+
+```{r Suppression des doublons}
+# Filtrage du tableau initial pour ne garder que les ventes simples 
+etape4 <- nbunique %>% 
+  filter(nb == 1)
+```
+
+## Etape5 -\> Jointure attributaire pour récupérer les informations des mutations dans la table sans doublon
+
+### Jointure
+
+```{r jointure}
+etape5 <- cbind(etape4,
+               etape3[match(etape4$id, etape3$id),
+               -1, # sans la première colonne (pour ne pas avoir deux colonnes id)
+                drop = TRUE]) %>% 
+          select(id, date, type, nature, codecommune, prix, surface, piece, latitude, longitude) # non selectionees : disposition, parcelle, departement
+```
+
+### Modification du format des colonnes (nombres entiers -\> nombres réels)
+
+```{r formatage}
+etape5$prix <- as.numeric(etape5$prix)
+etape5$surface <- as.numeric(etape5$surface)
+etape5$piece <- as.numeric(etape5$piece)
+```
+
+------------------------------------------------------------------------
+
+# Recherche valeurs de prix aberrantes
+
+```{r recherche des seuils de prix}
+summary(etape5$prix)
+```
+
+## Seuil prix bas (percentile)
+
+```{r recherche seuil de prix bas}
+quantile(etape5$prix, 0.015) # recherche valeur max. de prix des 1,5 % de mutations aux prix les plus faibles
+```
+
+## Seuil prix haut (histogramme)
+
+```{r recherche seuil de prix haut}
+options(scipen=999) # desactiver notation scientifique
+hist(etape5$prix, breaks = 50000, xlim = c(0,445000000))
+hist(etape5$prix, breaks = 50000, xlim = c(0,5000000))
+```
+
+## Calcul entités exclues par la variable prix
+
+```{r calcul entités exclues par prix}
+sum(!(etape5$prix >= 43000 & etape5$prix <= 5000000)) # nb de mutations exclues
+sum(!(etape5$prix >= 43000 & etape5$prix <= 5000000)) * 100 / dim(etape5)[1] # % de mutations exclues
+```
+
+------------------------------------------------------------------------
+
+# Recherche des valeurs de surface aberrantes
+
+## Création du jeux de données maisons et description
+
+```{r creation des jeux maisons}
+maisons <- etape5 %>% filter(type == 'Maison')
+summary(maisons$surface)
+```
+
+## Recherche du seuil max de surface des maisons
+
+```{r seuils surface maison}
+hist(maisons$surface, nclass = 500, xlim = c(0,3160))
+
+# histogramme avec seuil
+hist(maisons$surface, nclass = 500, xlim = c(0,400))
+```
+
+## Création du jeux de données appartements et description
+
+```{r creation des jeux appartements}
+appartements <- etape5 %>% filter (type == 'Appartement')
+summary(appartements$surface)
+```
+
+## Recherche du seuil max de surface des appartements
+
+```{r seuils surface appartements}
+summary(appartements$surface)
+hist(appartements$surface, nclass = 500, xlim = c(0,1500))
+
+# histogramme avec seuil
+hist(appartements$surface, nclass = 500, xlim = c(0,300))
+```
+
+## Calcul entités exclues par la variable surface
+
+### Maisons
+
+```{r calcul entités maisons exclues par prix}
+sum(!(maisons$surface >= 10 & maisons$surface <= 400)) # nb de mutations exclues
+sum(!(maisons$surface >= 10 & maisons$surface <= 400)) * 100 / dim(etape5)[1] # % de mutations exclues
+```
+
+### Appartements
+
+```{r calcul entités appartements exclues par prix}
+sum(!(appartements$surface >= 9 & appartements$surface <= 300)) # nb de mutations exclues
+sum(!(appartements$surface >= 9 & appartements$surface <= 300)) * 100 / dim(etape5)[1] # % de mutations exclues
+```
+
+------------------------------------------------------------------------
+
+# Supression des valeurs extrêmes et aberrantes de prix et surface
+
+## Etape 6 -\> Sélection
+
+```{r selection bornes}
+etape6 <- etape5 %>% 
+  filter(between(prix, 43000, 5000000)) %>%
+  filter(case_when(type == 'Maison' ~ between(surface, 10, 400)) | 
+         case_when(type == 'Appartement' ~ between(surface, 9, 300)))
+```
+
+## Calcul entités exclues par les variables prix et surface
+
+```{r calcul nb entites exclues prix et surface}
+dim(etape5)[1] - dim(etape6)[1] # nb de mutations exclues
+(dim(etape5)[1] - dim(etape6)[1]) * 100 / dim(etape5)[1] # % de mutations exclues
+```
+
+------------------------------------------------------------------------
+
+# Calcul du prix au m² et suppression des valeurs extrêmes et aberrantes
+
+## Etape7 -\> Calcul de la variable prix/m²
+
+```{r creation variable prix m²}
+etape7 <- etape6 %>% 
+  mutate(prixm2 = prix/surface)
+```
+
+## Etape8 -\> Sélection des bornes de prix au m²
+
+```{r recherche des seuils de prix au m2}
+summary(etape7$prixm2)
+```
+
+### Fixer un seuil minimal des prix au m² (percentile)
+
+```{r seul min prix m²}
+quantile(etape7$prixm2, 0.01)
+```
+
+### Fixer un seuil maximal des prix au m² (histogramme)
+
+```{r seuil max prix m²}
+hist(etape7$prixm2, breaks = 1000, xlim = c(0,340000))
+hist(etape7$prixm2, breaks = 1000, xlim = c(0,30000))
+```
+
+### Filtres des valeurs
+
+```{r filtre prix m²}
+etape8 <- etape7 %>% 
+  filter(between(prixm2, 1500, 30000))
+```
+
+## Calcul entités exclues par a variable prixm2
+
+```{r calcul nb entités exclues }
+dim(etape7)[1] - dim(etape8)[1] # nb de mutations exclues
+(dim(etape7)[1] - dim(etape8)[1] ) * 100 / dim(etape7)[1] # % de mutations exclues
+```
+
+------------------------------------------------------------------------
+
+# Ajout année de mutation et prix et formatage prix/prixm2
+
+## Extraction de l'année à partir de la date
+
+```{r cars}
+etape8 <- etape8 %>% mutate(annee = substr(etape8$date, 1, 4))
+```
+
+## Arrondir les valeurs
+
+```{r arrondir}
+etape8$prix <- round(etape8$prix)
+etape8$prixm2 <- round(etape8$prixm2)
+```
+
+------------------------------------------------------------------------
+
+# Enrichissement des mutations avec variables administratives Insee
+
+## Etape9 -\> Ajout de variables relatives à la commune et à l'EPCI (Liste des communes du Code Officiel Géographique)
+
+```{r ajout COG}
+COG <- read.csv("data/COG.csv", sep = ",", encoding = "UTF-8")
+COG <- COG %>% 
+  mutate(codecommune = CODGEO)
+etape9 <- merge(etape8, COG, by = "codecommune", all.x = TRUE)
+```
+
+## Etape10 -\> Ajout de variables relatives au département (Liste des départements du Code Officiel Géographique)
+
+```{r ajout variables dpt}
+Dep <- read.csv("data/departement2020.csv", encoding = "UTF-8", sep = ";")
+Dep <- Dep %>% 
+  mutate(DEP = dep)
+etape10 <- merge(etape9, Dep, by = "DEP", all.x = TRUE)
+```
+
+## Etape11-\> Ajout de la catégorisation des communes de l'Insee
+
+```{r ajout typo Insee}
+TYPOINSEE <- read.csv("data/TYPOINSEE.csv", sep = ",", encoding = "UTF-8")
+TYPOINSEE <- TYPOINSEE %>% 
+  mutate(codecommune = Code)
+etape11 <- merge(etape10, TYPOINSEE, by = "codecommune", all.x = TRUE)
+```
+
+## Etape12 -\> Structuration du jeu de données final
+
+```{r structuration finale}
+DVFOK <- etape11 %>% 
+  select(id, date, annee, type, prix, surface, prixm2, codecommune, commune = LIBGEO, Dep = nccenr, EPCI = LIBEPCI, Typo_INSEE = typo, latitude, longitude)
+```
+
+------------------------------------------------------------------------
+
+# Export du jeu de données final en csv
+
+```{r export csv}
+write.csv(DVFOK, 'res/dvf-selection.csv', quote = FALSE, row.names = FALSE)
+```
+
+------------------------------------------------------------------------
+
+# Diagnostic des types de mutations
+
+## Calcul du nombre de mutations
+
+```{r nb mutations}
+length(unique(etape3$id))
+```
+
+## Nombre de mutations multiventes
+
+```{r nb mutations multiventes}
+MutationsComplexes <- nbunique %>% filter(nb > 1)
+length(unique(MutationsComplexes$id))
+```
+
+## Nombre de mutations monoventes/monolignes
+
+```{r nb mutations monoventes monolignes}
+uniquesimple <- etape3 %>% group_by(id) %>% summarise(prix = first(prix), surface = first(surface), nb = n())
+nbtransactionssimplemonoligne <- uniquesimple %>% filter(nb == 1)
+length(unique(nbtransactionssimplemonoligne$id))
+```
+
+## Nombre de mutations monoventes/multilignes
+
+```{r nb mutations monoventes multilignes}
+A <- length(unique(etape3$id))
+B <- length(unique(nbtransactionssimplemonoligne$id))
+A - B
+```
+
+## Diagnostic du nombre de biens par mutation
+
+```{r nb de biens par mutation}
+diaggroup <- nbunique %>% mutate(as.character(nb)) %>% group_by(nb) %>% summarise(tot = n())
+print(diaggroup)
+```
+
+## Nombre de mutations multiventes, nombre total et nombre moyen de biens associés
+
+```{r stat sur mutations}
+length(MutationsComplexes$id)
+sum(MutationsComplexes$nb)
+mean(MutationsComplexes$nb)
+```
+

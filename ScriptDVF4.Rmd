@@ -1,0 +1,1288 @@
+---
+title: 'DVF Script 4 - DONNÉES DVF À UNE ÉCHELLE LOCALE'
+author: '[Boris Mericskay](https://perso.univ-rennes2.fr/boris.mericskay) et [Florent Demoraes](https://perso.univ-rennes2.fr/florent.demoraes), adapté par Charlotte Le Mogne'
+date: '02/07/2021 - Mise à jour 14/10/2025 - Adaptation le 28/10/2025'
+output:
+  html_document: 
+    toc: yes
+    toc_float:
+      collapsed: yes
+      smooth_scroll: yes
+    number_sections: yes
+    toc_depth: 4
+  word_document:
+    toc: yes
+    number_sections: true
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Ce script inclut plusieurs utilisations des données DVF :  
+  - exploration des prix au m2 et des volumes à l’échelon des Iris  
+  - exploration des prix au m2 et des volumes à l’échelon des sections cadastrales  
+  - lissage spatial des prix au m2 (Iris, sections cadastrales et mutations)  
+  - typologie à partir d’indicateurs immobiliers et cartographie des sous-marchés associés  
+  - lissage spatial par année dans une sélection de la zone d'étude et en nombre de smic
+
+# Paramétrage
+
+## Chargement des packages nécessaires
+
+```{r loading package, warning = FALSE, message = FALSE}
+library(openxlsx) # import données excel
+library(tidyverse) # Manipulation de données
+library(sf) # Manipulation de données spatiales
+library(happign) # Import de données IGN
+library(mapsf) # Cartographie thématique
+library(spdep) # pour calculer l'auto-corrélation spatiale
+library(geoR) # pour calculer le semi-variogramme empirique
+library(spatstat) # pour produire des surfaces lissées
+library(terra) # pour le traitement de données matricielles (raster)
+library(cluster) # pour la CAH
+```
+
+## Variables de sélection et d'import wfs
+
+```{r parametrage}
+
+list_select_reg <- c("11")
+list_select_dep <- c("75", "92", "93", "94") # liste des departements sélectionnés
+
+# View(get_layers_metadata(data_type = "wfs")) # liste couches ign disponibles via happign
+
+wfs_com <- "LIMITES_ADMINISTRATIVES_EXPRESS.LATEST:commune"
+# get_wfs_attributes("LIMITES_ADMINISTRATIVES_EXPRESS.LATEST:commune")
+
+wfs_iris <- "STATISTICALUNITS.IRIS:contours_iris"
+# get_wfs_attributes("STATISTICALUNITS.IRIS:contours_iris")
+
+wfs_sc <- "CADASTRALPARCELS.PARCELLAIRE_EXPRESS:feuille"
+# get_wfs_attributes("CADASTRALPARCELS.PARCELLAIRE_EXPRESS:feuille")
+```
+
+------------------------------------------------------------------------
+
+# Import des données
+
+Plusieurs jeux de données sont utilisées :  
+  - données DVF de la zone d'étude (voir script 1)  
+  - données géographiques IGN des communes de la zone d'étude élargie à sa région  
+  - données géographiques IGN des Iris et sections cadastrales  
+  - données annuelles Insee d'évolution du Smic  
+
+## Données DVF
+
+### Import du jeu de données sur la sélection de mutations
+
+```{r import donnees}
+df_DVF <- read.csv("res/dvf-selection.csv", encoding = "UTF-8")
+```
+
+### Création d'un tableau des indicateurs immobiliers de la sélection
+
+```{r synthese indicateurs immo}
+RecapDVF <- df_DVF %>% 
+  group_by(type) %>% 
+  summarise(tot = n(), prixmed = round(median(prix)), prixmoy = round(mean(prix)), surfmed = round(median(surface)), surfmoy = round(mean(surface)), prixm2med = round(median(prixm2)), prixm2moy = round(mean(prixm2)))
+RecapDVF <- RecapDVF %>% mutate(part = (tot / sum(tot) * 100))
+
+print(RecapDVF)
+```
+
+
+```{r synthese indicateurs immo par année}
+RecapDVF_annuel <- df_DVF %>%
+  group_by(annee) %>%
+  summarise(
+    nb_mutations = n(),
+    prixm2_moyen = mean(prixm2, na.rm = TRUE)
+  )
+print(RecapDVF_annuel)
+```
+### Création d'un semis de points correspondant aux mutations
+
+```{r creation objet spatial}
+sf_DVF <- st_as_sf(df_DVF, coords = c("longitude","latitude"), crs = 4326) # df vers objet sf à partir des coordonnées XY
+sf_DVF <- st_transform(sf_DVF, 2154)
+plot(st_geometry(sf_DVF), pch = ".", cex = 0.005)
+```
+
+## Données administratives IGN (via happign)
+
+### Import de la couche Communes
+
+```{r import couche communes, warning = FALSE, message = FALSE}
+# import happign, sélection des communes avec codes de région sélectionnés (voir paramètres)
+sf_com <- get_wfs(layer = wfs_com,
+                  ecql_filter = paste0("code_insee_de_la_region IN ('",
+                                       paste(list_select_reg, collapse = "','"),
+                                       "')"))
+sf_com <- st_transform(sf_com, 2154)
+plot(sf_com["code_insee"])
+```
+
+### Création couche départements à partir de couche communes
+
+```{r creaton couche departements}
+sf_dep <- sf_com %>% 
+  filter(code_insee_du_departement %in% list_select_dep) %>%
+  group_by(code_insee_du_departement) %>%
+  summarize(geometry = st_union(geometry))
+plot(sf_dep["code_insee_du_departement"])
+```
+
+### Import de la couche Iris
+
+```{r import couche iris, warning = FALSE, message = FALSE}
+# import happign, sélection des iris avec codes de départements sélectionnés (voir paramètres)
+sf_iris <- get_wfs(layer = wfs_iris,
+                       ecql_filter = paste0("strSubstring(code_insee, 0, 2) IN ('",
+                                            paste(list_select_dep, collapse = "','"),
+                                            "')"))
+sf_iris <- st_transform(sf_iris, 2154)
+plot(sf_iris["code_insee"])
+```
+
+### Import de la couche sections cadastrales
+
+```{r import couche sections cadastrales, warning = FALSE, message = FALSE}
+# import happign, sélection des sections cadastrales avec codes de départements sélectionnés
+sf_sc <- get_wfs(layer = wfs_sc,
+                  ecql_filter = paste0("code_dep IN ('", 
+                                       paste(list_select_dep, collapse = "','"),
+                                       "')"))
+sf_sc <- st_transform(sf_sc, 2154)
+plot(sf_sc["code_insee"])
+```
+
+## Données Insee
+
+Les données ont été téléchargées à l'adresse https://www.insee.fr/fr/statistiques/1375188.
+
+```{r import donnees smic, warning = FALSE, message = FALSE}
+df_smic <- read.xlsx("data/marc-salair-smic.xlsx", startRow = 3) %>%
+  select(annee = Année,
+         smic = `Smic.horaire.brut1&#10;(en.euros)`) %>% # conversion texte vers num
+  mutate(annee = as.integer(annee),
+         smic = as.numeric(smic)) %>%
+  filter(annee %in% seq(2014, 2024)) %>%
+  group_by(annee) %>%
+  summarise(smic = max(smic, na.rm = TRUE)) %>% # sélection de la valeur du smic la plus élevée
+  ungroup()
+```
+
+------------------------------------------------------------------------
+
+# Exploration des prix et des volumes à l'échelon des Iris
+
+## Calcul, analyse et cartographie du prix moyen au m² par Iris
+
+### Calcul prixm2 moyen par Iris
+
+```{r calcul et carto prix moy m2 Iris}
+# Calcul du prix moyen au m² par IRIS
+IRISDVF <- sf_iris %>% st_join(sf_DVF) %>% group_by(code_iris) %>% summarise(Prixm2 = round(mean(prixm2)))
+```
+
+### Observation des prixm2 moyens par Iris
+
+```{r observation prix moyen m2 iris}
+summary(IRISDVF$Prixm2)
+boxplot(IRISDVF$Prixm2)$stats
+hist(IRISDVF$Prixm2, breaks = 50)
+```
+
+### Cartographie prix moyen m2 Iris
+
+```{r carto prix moy m2 Iris}
+# Sélection des communes dont le nom sera affiché sur la carte
+list_com_select <- c("Paris", "Saint-Denis", "Boulogne-Billancourt", "Montreuil", "Nanterre", "Vitry-sur-Seine", "Créteil")
+sf_com_select <- sf_com[which(sf_com$nom_officiel %in% list_com_select),]
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 3))
+
+# Affichage des communes en arrière-plan avec centrage sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "grey20", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4])) 
+
+mf_map(
+  x = IRISDVF,
+  var = "Prixm2",
+  type = "choro",
+  breaks = c(1600, 3000, 6000, 9000, 12000, 16000),
+  pal = c("#1a9641", "#a6d96a", "#ffffbf", "#fdae61", "#d7191c"),
+  lwd = 0.001,
+  border = "grey20",
+  leg_title = "Prix moyen/m² \n(Euros)", 
+  leg_pos = "bottomleft",
+  leg_box_border = "white",
+  leg_no_data = "Aucune mutation",
+  col_na = NA,
+  leg_val_rnd = 0,
+  leg_title_cex = 0.6,
+  leg_val_cex = 0.4,
+  leg_size = 0.7,
+  add = TRUE
+)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]), add= TRUE) 
+
+# Ajouter les étiquettes des communes selectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.5, pos = 3, font = 4, offset = 0)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier par Iris dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          IGN et DGFip, 2025", cex = 0.5, pos = 'rightbottom')
+```
+
+## Calcul et cartographie du nombre de mutations par Iris
+
+### Calcul du nombre de mutations par Iris
+
+```{r calcul nb mutations Iris}
+# Calcul du nombre de mutations par IRIS
+IRISDVF <- IRISDVF %>% mutate(Nbmutations = lengths(st_intersects(IRISDVF, sf_DVF)))
+IRISDVF <- IRISDVF %>% na.omit() # pour supprimer les valeurs manquantes
+```
+
+### Cartographie du nombre de mutations par Iris
+
+```{r carto nb mutations Iris}
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 3))
+
+# Affichage des communes en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4])) 
+
+# Affichage des IRIS
+plot(st_geometry(sf_iris), # appel du jeu de données
+     border = "grey80", # couleur de la bordure des IRIS
+     add = TRUE,
+     lwd = 0.05) 
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]), add= TRUE) 
+
+# Affichage des symboles proportionnels (nombre de mutations)
+mf_map(x = IRISDVF,
+          type = "prop",
+          var = "Nbmutations", # variable à cartographier
+          col = "black", # couleur des cercles
+          alpha = 0.2,
+          border = "black",  # couleur du contour des cercles
+          inches = 0.05, # taille du cercle max
+          lwd = 0.4, # épaisseur du contour des cercles
+          leg_pos = NA,
+          add = TRUE)
+
+# Affichage de la légende
+mf_legend(type = 'prop',
+          val = c(median(IRISDVF$Nbmutations), max(IRISDVF$Nbmutations)),
+          pos = "bottomleft",
+          title = "Nombre de mutations",
+          title_cex = 0.7,
+          lwd = 0.5,
+          val_cex = 0.4,
+          inches = 0.04,
+          col = "black",
+          border = "black",
+          alpha = 0.5,
+          frame = FALSE,
+          val_rnd = 0
+)
+
+# Ajouter les étiquettes des communes selectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.5, pos = 3, font = 4, offset = 0)
+
+# Habillage de la carte
+mf_title("Nombre de mutations par Iris dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          IGN et DGFip, 2025", cex = 0.5, pos = 'rightbottom')
+```
+
+# Exploration des prix et des volumes à l'échelon des sections cadastrales
+
+## Calcul et cartographie du prix moyen au m² par section cadastrale
+
+### Calcul du prix moyen m2 par section
+
+```{r calcul prix moy m2 sections cadastrales}
+# Calcul du prix moyen au m² par section
+SectionsDVF <- sf_sc %>% st_join(sf_DVF) %>% group_by(gid) %>% summarise(Prixm2 = round(mean(prixm2)))
+SectionsDVF <- SectionsDVF %>% na.omit() # pour supprimer les valeurs manquantes
+```
+
+### Observation des prix au m2 moyens par section
+
+```{r observation prix moyen m2 section}
+summary(SectionsDVF$Prixm2)
+boxplot(SectionsDVF$Prixm2)$stats
+hist(SectionsDVF$Prixm2, breaks = 50)
+```
+
+### Cartographie du prix moyen m2 par section
+
+```{r carto prix moy m2 sections cadastrales}
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 3))
+
+# Affichage des communes en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4])) 
+
+# Affichage de la carte des prix au m² par section cadastrale
+mf_map(
+  x = SectionsDVF,
+  var = "Prixm2",
+  type = "choro",
+  breaks = c(1600, 3000, 6000, 9000, 12000, 16000),
+  pal = c("#1a9641", "#a6d96a", "#ffffbf", "#fdae61", "#d7191c"),
+  lwd = 0.001,
+  border = "grey30",
+  leg_title = "Prix moyen/m² \n(Euros)", 
+  leg_pos = "bottomleft",
+  leg_box_border = "white",
+  leg_no_data = "Aucune mutation",
+  col_na = NA,
+  leg_val_rnd = 0,
+  leg_title_cex = 0.6,
+  leg_val_cex = 0.4,
+  leg_size = 0.7,
+  add = TRUE
+)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]), add= TRUE) 
+
+# Ajouter les étiquettes des communes selectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.5, pos = 3, font = 4, offset = 0)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier par section cadastrale dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          IGN et DGFip, 2021", cex = 0.5, pos = 'rightbottom')
+```
+
+## Calcul et cartographie du nombre de mutations par section cadastrale
+
+### Calcul du nombre de mutations par section
+
+```{r calcul nb mutations section cadastrale}
+# Calcul du nombre de mutations par section
+SectionsDVF <- SectionsDVF %>% mutate(Nbmutations = lengths(st_intersects(SectionsDVF, sf_DVF)))
+```
+
+### Cartographie du nombre de mutations par sections
+
+```{r carto nb mutations section cadastrale}
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 3))
+
+# Affichage des communes de RM en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_sc)[1], st_bbox(sf_sc)[3]), ylim = c(st_bbox(sf_sc)[2], st_bbox(sf_sc)[4])) 
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_sc)[1], st_bbox(sf_sc)[3]), ylim = c(st_bbox(sf_sc)[2], st_bbox(sf_sc)[4]), add= TRUE) 
+
+# Affichage des sections cadastrales
+plot(st_geometry(SectionsDVF), # appel du jeu de données
+     border = "grey80", # couleur de la bordure
+     add = TRUE,
+     lwd = 0.05) 
+
+# Affichage des symboles proportionnels (nombre de mutations)
+
+mf_map(x = SectionsDVF,
+          type = "prop",
+          var = "Nbmutations", # variable à cartographier
+          col = "black", # couleur des cercles
+          alpha = 0.5,
+          border = "black",  # couleur du contour des cercles
+          inches = 0.04, # taille du cercle max
+          lwd = 0.5, # épaisseur du contour des cercles
+          leg_title = "Ventes d'appartements \npar commune",
+          leg_pos = NA,
+          add = TRUE)
+
+# Affichage de la légende
+mf_legend(type = 'prop',
+          val = c(median(SectionsDVF$Nbmutations), max(SectionsDVF$Nbmutations)),
+          pos = "bottomleft",
+          title = "Nombre de mutations",
+          title_cex = 0.7,
+          lwd = 0.01,
+          val_cex = 0.4,
+          inches = 0.04,
+          col = "black",
+          border = "black",
+          alpha = 0.5,
+          frame = FALSE,
+          val_rnd = 0
+)
+
+# Ajouter les étiquettes des communes selectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.5, pos = 3, font = 4, offset = 0)
+
+# Habillage de la carte
+mf_title("Nombre de mutations par section cadastrale dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          IGN et DGFip, 2021", cex = 0.5, pos = 'rightbottom')
+```
+
+# Lissage spatial
+
+## Lissage spatial des prix de l'immobilier au m² calculés à partir des valeurs agrégées par Iris
+
+### Calcul des distances au plus proche voisin
+
+```{r calcul dist PPV Iris, warning = FALSE}
+# calcul des pseudo-centroides des Iris (en vue du calcul sur les plus proches voisins)
+IRISDVF.Centroids <- st_point_on_surface(IRISDVF)
+
+# Identification du plus proche voisin de chaque Iris
+listPPV <- knearneigh(IRISDVF.Centroids, k = 1) # liste plus proche voisin de chaque Iris
+PPV <- knn2nb(listPPV, row.names = IRISDVF.Centroids$code_iris) # conversion objet knn en objet nb
+distPPV <- nbdists(PPV, IRISDVF.Centroids) # distance entre plus proches voisins
+print(as.data.frame(t(as.matrix(summary(unlist(distPPV))))))
+hist(unlist(distPPV), breaks = 20,
+     main = "Distance au plus proche voisin",
+     col = "black", border = "white", xlab = "Distance", ylab = "Fréquence")
+```
+
+### Calcul de l'auto-corrélation spatiale des prix au m²
+
+```{r conversion iris en objet nb, warning = FALSE}
+# pour convertir les Iris en objet nb
+IRIS.nb <- poly2nb(pl = IRISDVF,
+                 snap = 50,
+                 queen = TRUE)
+
+#calcul du test de Moran
+moran.test(IRISDVF$Prixm2, listw = nb2listw(IRIS.nb, zero.policy = TRUE))
+```
+
+### Calcul du semi-variogramme empirique des prix au m² pour déterminer le rayon de lissage
+
+```{r calcul semi-variogramme iris, warning = FALSE}
+# Extraction des coordonnées géographiques
+coordinates <- st_coordinates(IRISDVF.Centroids)
+
+# pour créer un dataframe avec la structure attendue par le package geoR
+IRISDVF.Centroids.df <- data.frame(x = coordinates[, 1], y = coordinates[, 2], value = IRISDVF.Centroids$Prixm2)
+
+# convertir l'objet sf en objet geodata (requis par  geoR pour calculer le semi-variogramme)
+IRISDVF.Centroids.geodata <- as.geodata(IRISDVF.Centroids.df)
+
+# pour calculer le semi-variogramme empirique (fonction geoR)
+vario.ex <- variog(IRISDVF.Centroids.geodata, bin.cloud = TRUE, option = "bin")
+plot(vario.ex, main = "Semi-variogramme du prix au m² de l'immobilier en fonction de la distance", cex.main = 1)
+lines(vario.ex, type = "l", lty = 2, col = "red")
+```
+
+Considérant la valeur très élevée de la portée du semi-variogramme au regard de la distance moyenne entre Iris et de la taille de la zone d'étude, elle n'a pas été utilisée pour renseigner le rayon sigma de lissage. 
+
+### Carte lissée des prix de l'immobilier au m² calculés à partir des valeurs agrégées par Iris
+
+```{r carte lissee prix Iris}
+# pour définir le contour de la zone d'étude comme emprise pour le lissage (sinon le lissage est calculé sur une fenêtre rectangulaire)
+EmprisePPC <- as.owin(st_geometry(sf_iris))
+
+# pour récupérer les coordonnées du centroïde des IRIS
+pts <- st_coordinates(st_point_on_surface(st_geometry(IRISDVF)))
+
+# pour créer un objet ppp (format spatstat) et y intégrer dedans l'emprise et les valeurs à lisser (prix au m²)
+IRISDVF.ppp <- ppp(pts[,1], pts[,2], window = EmprisePPC, marks = IRISDVF$Prixm2)
+
+# pour calculer la surface lissée (rayon lissage : 1 km et resolution spatiale de l'image : 100 m2)
+cartelissee <- Smooth(IRISDVF.ppp, sigma = 500, eps = 100)
+
+# Conversion de la surface lissée au format raster
+cartelissee.raster <- rast(cartelissee)
+crs(cartelissee.raster) <- st_crs(sf_com)$srid
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 2))
+
+# pour afficher la surface lissée et définir l'habillage
+# Calcul des seuils
+bks <- unique(mf_get_breaks(values(cartelissee.raster), breaks = "q6"))
+
+# Création d'une palette de couleurs (double gradation harmonique)
+cols <- c("#2a9c4e", "#77c35c", "#c4e687", "#ffffc0", "#fec981", "#dc292c")
+
+# Affichage des communes en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]))
+
+# Affichage de la carte lissée et du contour des Iris
+plot(cartelissee.raster, breaks = bks, col = cols, add = T, legend = F)
+plot(IRISDVF$geometry, border = "grey60", lwd = 0.05, lty = 3, add = T)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]), add= TRUE) 
+
+# Affichage de la légende
+mf_legend(type = "choro",
+          pos = "bottomleft",
+          title = "Prix moyen \nau m²",
+          val = bks,
+          no_data = FALSE,
+          val_rnd = -1,
+          pal = cols,
+          size = 0.7)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          Sources : IGN et DGFip - Rayon : 500 m,\n          résolution : 1 ha - A partir des Iris", cex = 0.4, pos = 'rightbottom')
+
+# Ajouter les étiquettes des communes sélectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.7, pos = 3, font = 4, offset = 0)
+```
+
+## Lissage spatial du prix de l'immobilier au m² calculés à partir des valeurs agrégées par section cadastrale
+
+### Calcul des distances au plus proche voisin et de l'auto-corrélation spatiale des prix au m²
+
+```{r calcul dist PPV et autocorrelation spatiale section cadastrale, warning = FALSE}
+# pour calculer les pseudo-centroides des sections cadastrales (indispensable pour le calcul sur les plus proches voisins)
+SectionsDVF.Centroids <- st_point_on_surface(SectionsDVF)
+
+# Calcul sur les plus proches voisins
+listPPV <- knearneigh(SectionsDVF.Centroids, k = 1) # pour connaître le plus proche voisin de chaque section cadastrale
+PPV <- knn2nb(listPPV, row.names = SectionsDVF.Centroids$gid) # pour convertir l'objet knn en objet nb
+distPPV <- nbdists(PPV, SectionsDVF.Centroids) # pour connaître la distance entre plus proches voisins
+print(as.data.frame(t(as.matrix(summary(unlist(distPPV))))))
+hist(unlist(distPPV), breaks = 20,
+     main = "Distance au plus proche voisin",
+     col = "black", border = "white", xlab = "Distance", ylab = "Fréquence")
+
+# pour convertir les sections en objet nb
+Section.nb <- poly2nb(pl = SectionsDVF,
+                 snap = 50,
+                 queen = TRUE)
+
+#calcul du test de Moran
+moran.test(SectionsDVF$Prixm2, listw = nb2listw(Section.nb, zero.policy = TRUE), na.action=na.pass)
+```
+
+### Carte lissée des prix de l'immobilier au m² calculés à partir des valeurs agrégées par section cadastrale
+
+```{r carte lissee prix section cadastrale}
+# pour définir le contour de la zone d'étude comme emprise pour le lissage (sinon le lissage est calculé sur une fenêtre rectangulaire)
+EmprisePPC <- as.owin(st_geometry(sf_iris))
+
+# pour récupérer les coordonnées du centroïde des sections
+pts <- st_coordinates(st_point_on_surface(st_geometry(SectionsDVF)))
+
+# pour créer un objet ppp (format spatstat) et y intégrer dedans l'emprise et les valeurs à lisser (prix au m²)
+Sections.ppp <- ppp(pts[,1], pts[,2], window = EmprisePPC, marks = SectionsDVF$Prixm2)
+
+# pour calculer la surface lissée (rayon lissage : 1 km et resolution spatiale de l'image : 100 m2)
+cartelissee <- Smooth(Sections.ppp[!is.na(marks(Sections.ppp))], sigma = 500, eps = 100)
+
+# Conversion de la surface lissée au format raster
+cartelissee.raster <- rast(cartelissee)
+crs(cartelissee.raster) <- st_crs(sf_com)$srid
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 2))
+
+# pour afficher la surface lissée et définir l'habillage
+# Calcul des seuils
+bks <- unique(mf_get_breaks(values(cartelissee.raster), breaks = "q6"))
+
+# Création d'une palette de couleurs (double gradation harmonique)
+cols <- c("#2a9c4e", "#77c35c", "#c4e687", "#ffffc0", "#fec981", "#dc292c")
+
+# Affichage des communes en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(SectionsDVF)[1], st_bbox(SectionsDVF)[3]), ylim = c(st_bbox(SectionsDVF)[2], st_bbox(SectionsDVF)[4]))
+
+# Affichage de la carte lissée et du contour des sections
+plot(cartelissee.raster, breaks = bks, col = cols, add = T, legend = F)
+plot(SectionsDVF$geometry, border = "grey60", lwd = 0.05, lty = 3, add = T)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_sc)[1], st_bbox(sf_sc)[3]), ylim = c(st_bbox(sf_sc)[2], st_bbox(sf_sc)[4]), add= TRUE) 
+
+# Affichage de la légende
+mf_legend(type = "choro",
+          pos = "bottomleft",
+          title = "Prix moyen \nau m²",
+          val = bks,
+          no_data = FALSE,
+          val_rnd = -1,
+          pal = cols,
+          size = 0.7)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "         Sources : IGN, DGFip - Rayon : 500 m\n         résolution : 100 m² - A partir des sections cadastrales", cex = 0.4, pos = 'rightbottom')
+
+# Ajouter les étiquettes des communes sélectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.7, pos = 3, font = 4, offset = 0)
+```
+
+## Lissage spatial des prix de l'immobilier au m² calculés directement à partir des mutations immobilières sur l'ensemble de la zone d'étude
+
+### Calcul de la distance au plus proche voisin et de l'auto-corrélation spatiale des prix au m²
+
+Cette étape a été testée mais n'est pas active par défaut considérant le temps de calcul nécessaire.
+
+```{r calcul dist PPV et autocorrelation spatiale mutations, warning = FALSE}
+# listPPV <- knearneigh(sf_DVF, k = 1) # pour connaître le plus proche voisin de chaque mutation
+# PPV <- knn2nb(listPPV, row.names = sf_DVF$id) # pour convertir l'objet knn en objet nb
+# distPPV <- nbdists(PPV, sf_DVF) # pour connaître la distance entre plus proches voisins
+# print(as.data.frame(t(as.matrix(summary(unlist(distPPV))))))
+# hist(unlist(distPPV), nclass = 200,
+#      main = "Distance au plus proche voisin",
+#      col = "black", border = "white", xlab = "Distance", ylab = "Fréquence", xlim = c(0,150))
+# 
+# #calcul du test de Moran
+# moran.test(sf_DVF$prixm2, listw = nb2listw(PPV))
+```
+
+### Carte lissée des prix de l'immobilier au m² calculés directement à partir des mutations immobilières sur Paris et la petite couronne (2014-2024)
+
+```{r carte lissee calculee a partir mutations, warning = FALSE}
+# l'emprise du lissage correspond à l'étendue de Paris et la petite couronne avec une zone tampon de 0,5 km autour afin d'englober les mutations limitrophes et réduire l'effet de bord
+EmprisePPC.ZT <- as.owin(st_geometry(st_buffer(sf_iris, 500)))
+
+# Extraction des coordonnées spatiales
+coordinates <- st_coordinates(sf_DVF)
+
+# pour créer un objet ppp (format spatstat) et y intégrer dedans l'emprise et les valeurs à lisser (prix moyen au m²)
+# NB : on considère dans un premier temps les mutations sur l'ensemble de la Bretagne, et on ne retient que celles qui sont incluses dans l'emprise créée à l'étape précédente
+sf_DVF.ppp <- ppp(x = coordinates[, 1], y = coordinates[, 2], window = EmprisePPC.ZT, marks = sf_DVF$prixm2)
+
+# pour calculer la surface lissée (rayon lissage : 0,5 km et résolution spatiale de l'image : 100 m2) --> calcul long
+cartelissee <- Smooth(sf_DVF.ppp, sigma = 500, eps = 100)
+
+# Conversion de la surface lissée au format raster
+cartelissee.raster <- rast(cartelissee)
+crs(cartelissee.raster) <- st_crs(sf_com)$srid
+
+# découpage de la surface lissée sur l'emprise Paris et petite couronne
+cartelissee.raster <- mask(cartelissee.raster, sf_iris) 
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 2))
+
+# pour afficher la surface lissée et définir l'habillage de la carte
+# Calcul des seuils
+bks <- unique(mf_get_breaks(values(cartelissee.raster), breaks = "q6"))
+
+# Création d'une palette de couleurs (double gradation harmonique)
+cols <- c("#2a9c4e", "#77c35c", "#c4e687", "#ffffc0", "#fec981", "#dc292c")
+
+# Affichage des communes en arrière-plan et centrage sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]))
+
+# Affichage de la carte lissée et du contour des IRIS
+plot(cartelissee.raster, breaks = bks, col = cols, add = T, legend = F)
+plot(sf_iris$geometry, border = "grey60", lwd = 0.05, lty = 3, add = T)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_sc)[1], st_bbox(sf_sc)[3]), ylim = c(st_bbox(sf_sc)[2], st_bbox(sf_sc)[4]), add= TRUE) 
+
+# Affichage de la légende
+mf_legend(type = "choro",
+          pos = "bottomleft",
+          title = "Prix moyen \nau m²",
+          val = bks,
+          no_data = FALSE,
+          val_rnd = -1,
+          pal = cols,
+          size = 0.7)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier dans Paris et la petite couronne (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "         Sources : IGN, DGFip - Rayon : 500 m\n         résolution : 100 m² - A partir des mutations", cex = 0.4, pos = 'rightbottom')
+
+# Ajouter les étiquettes des communes sélectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.7, pos = 3, font = 4, offset = 0)
+```
+
+# Elaboration d'une typologie à partir d'indicateurs immobiliers et cartographie des sous-marchés associés
+
+## Transfert d'attributs des Iris vers les mutations (jointure spatiale)
+
+```{r transfert attributs}
+MutationsIRIS <- sf_DVF %>% st_join(sf_iris)
+MutationsIRIS <- as.data.frame(MutationsIRIS)
+```
+
+## Création d'un tableau avec les variables par Iris à soumettre à la CAH
+
+```{r preparation tableau pour CAH}
+IRISDVFClassif1 <- MutationsIRIS %>% group_by(code_iris) %>%
+  summarise(Nbtransactions = n(),
+            Prixmoyen = round(mean(prix)),
+            Prixm2moyen = round(mean(prixm2)),
+            Surfacemoyenne = round(mean(surface)),
+            PropMaison = length(type[type == "Maison"]) / Nbtransactions * 100,
+            PropAppart = length(type[type == "Appartement"]) / Nbtransactions * 100)
+
+IRISDVFClassif <- data.frame(IRISDVFClassif1[, c("Nbtransactions", "Prixmoyen", "Prixm2moyen", "Surfacemoyenne", "PropMaison", "PropAppart")])
+```
+
+## Centrage et réduction des variables
+
+```{r centrage reduction variables}
+IRISDVFClassifScale <- scale(IRISDVFClassif)
+```
+
+## Mise en oeuvre de la CAH
+
+```{r lancement CAH}
+CAHIRIS <- agnes(IRISDVFClassifScale,
+                     metric = "euclidean",
+                     method = "ward")
+```
+
+## Graphiques des gains d'inertie inter-classe
+
+```{r graphiques gain inertie}
+sortedHeight<- sort(CAHIRIS$height, decreasing = TRUE)
+relHeight<-sortedHeight / sum(sortedHeight) * 100
+cumHeight<- cumsum(relHeight)
+
+barplot(relHeight[1:30], names.arg = seq(1, 30, 1), col = "black", border = "white", xlab = "Noeuds", ylab = "Part de l'inertie totale (%)")
+barplot(cumHeight[1:30], names.arg = seq(1, 30, 1), col = "black", border = "white", xlab = "Nombre de classes", ylab = "Part de l'inertie totale (%)")
+```
+
+## Arbre de classification hiérarchique
+
+```{r arbre classification}
+dendroCSP <- as.dendrogram(CAHIRIS)
+plot(dendroCSP, leaflab = "none")
+```
+
+## Partition (en n classes)
+
+```{r partition en n classes}
+clusIRIS <- cutree(CAHIRIS, k = 5)
+IRISCluster <- IRISDVFClassif1
+IRISCluster$CLUSIMMO <- factor(clusIRIS,
+                                   levels = 1:5,
+                                   labels = paste("Classe", 1:5))
+```
+
+## Création d'un tableau avec les caractéristiques des groupes
+
+```{r creation df avec variables des classes}
+RecapCAHIRIS <- IRISCluster %>% group_by(CLUSIMMO) %>% summarise(NB= n(), NbTransac = round(mean(Nbtransactions)), Prixmoyen = round(mean(Prixmoyen)), Prixm2 = round(mean(Prixm2moyen)), Surface = round(mean(Surfacemoyenne)), PropMaison = mean(PropMaison), PropAppart = mean(PropAppart))
+
+print(RecapCAHIRIS)
+```
+
+## Graphique des écarts à la moyenne
+
+```{r diagramme en barres ecarts a la moyenne}
+SyntheseCAHIRIS <- RecapCAHIRIS %>% mutate(
+  nbtransacmoy = mean(IRISDVFClassif$Nbtransactions),
+  surfacemoy = mean(IRISDVFClassif$Surfacemoyenne),
+  prixmoy = mean(IRISDVFClassif$Prixmoyen),
+  prixm2moyen = mean(IRISDVFClassif$Prixm2moyen),
+  propmaisonmoyen = mean(IRISDVFClassif$PropMaison),
+  propappartmoyen = mean(IRISDVFClassif$PropAppart),
+  NbMutations = (NbTransac - nbtransacmoy) / nbtransacmoy * 100,
+  Prix = (Prixmoyen - prixmoy) / prixmoy * 100,
+  Prixm2 = (Prixm2 - prixm2moyen) / prixm2moyen * 100,
+  Surface = (Surface - surfacemoy) / surfacemoy * 100,
+  PropMaison = (PropMaison - propmaisonmoyen) / propmaisonmoyen * 100,
+  PropAppart = (PropAppart - propappartmoyen) / propappartmoyen * 100
+)
+
+# pour créer un nouveau tableau avec une sélection de colonnes à faire apparaître sur le graphique
+SyntheseCAHIRIS <- data.frame(SyntheseCAHIRIS[, c("CLUSIMMO", "NbMutations", "Surface", "Prix", "Prixm2", "PropMaison", "PropAppart")])
+
+gather <- SyntheseCAHIRIS %>% gather(key = variable, value = "value", NbMutations:PropAppart)
+
+ggplot(gather, aes(x = variable, y = value, fill = CLUSIMMO)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  scale_fill_manual(values = c("#2A9D8F","#264653","#fcbf49","#e45c3a","#0074D9")) +
+  ylab("Variation par rapport à la moyenne métropolitaine (%)") +
+  theme_bw() +
+  theme(legend.position = "none") +
+  facet_wrap(~CLUSIMMO, ncol = 1)
+```
+
+## Carte de la typologie montrant les sous-marchés immobiliers métropolitains
+
+```{r carto typo}
+# pour joindre le résultat de la typologie dans la couche des IRIS
+IRISDVFCAH <- left_join(sf_iris, IRISCluster, by = "code_iris")
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 2))
+
+# Création d'une palette de couleurs
+cols <- c("#2A9D8F","#264653","#fcbf49","#e45c3a","#0074D9")
+
+# Trier les valeurs
+IRISDVFCAH <- IRISDVFCAH[order(IRISDVFCAH$CLUSIMMO, decreasing = FALSE),]
+
+# Affichage des communes en arrière-plan et centrage de la carte sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]))
+
+mf_map(
+  type = 'typo',
+  x = IRISDVFCAH,
+  var = "CLUSIMMO",
+  pal = cols,
+  border = NA,
+  leg_pos = NA,
+  add = TRUE
+  )
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_iris)[1], st_bbox(sf_iris)[3]), ylim = c(st_bbox(sf_iris)[2], st_bbox(sf_iris)[4]), add= TRUE) 
+
+# Affichage de la légende
+mf_legend(
+  type = 'typo',
+  pos = "bottomleft",
+  val = unique(IRISDVFCAH$CLUSIMMO),
+  pal = cols,
+  title = "Sous-marchés",
+  val_cex = 0.35,
+  size = 0.7,
+  box_cex = c(1, 0.75),
+  box_border = "white"
+)
+
+# Habillage de la carte
+mf_title("Sous-marchés immobiliers dans Paris et la petite couronne à l'échelon des IRIS (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "          Sources : IGN et DGFip - Typologie obtenue par CAH", cex = 0.4, pos = 'rightbottom')
+
+# Ajouter les étiquettes des communes sélectionnées plus haut
+mf_label(sf_com_select, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.7, pos = 3, font = 4, offset = 0)
+```
+
+## Export des Iris contenant la typologie issue de la CAH au format geopackage (pour une utilisation dans un SIG par exemple)
+
+```{r export Iris en gpkg, message = FALSE, warning = FALSE}
+st_write(IRISDVFCAH, "res/IRISDVFCAH.gpkg", append = FALSE, quiet = TRUE)
+```
+
+
+# Lissage spatial des prix au m² des appartements entre 2014 et 2024 : zoom sur l'EPCI de Plaine Commune
+
+Afin d'observer les caractéristiques propres à l'EPCI de Plaine Commune, la discrétisation a été calculée à partir des données de ce territoire uniquement.
+
+## Préparation du jeu de données
+
+```{r prepa jeu donnees pour lissage par annee}
+# pour garder les communes de l'EPCI de Plaine Commune
+sf_com_PlaineCommune <- sf_com %>% filter(codes_siren_des_epci =="200054781/200057867")
+
+# pour garder les mutations de Plaine commune avec un tampon de 500 mètres
+sf_DVF_PlaineCommune <- sf_DVF[lengths(st_intersects(sf_DVF, st_buffer(sf_com_PlaineCommune, 500))) > 0, ]
+```
+
+## Exploration des données
+
+```{r synthese indicateurs immo à Plaine Commune}
+summary(sf_DVF_PlaineCommune$prixm2)
+hist(sf_DVF_PlaineCommune$prixm2, breaks = 100, main = "Distribution des prix au m2 à Plaine Commune entre 2014 et 2024")
+```
+
+## Lissage des prix au m2 à Plaine Commune
+
+```{r carte lissee Plaine Commune calculee a partir mutations, warning = FALSE}
+# l'emprise du lissage correspond à l'étendue de Paris et la petite couronne avec une zone tampon de 0,5 km autour afin d'englober les mutations limitrophes et réduire l'effet de bord
+EmprisePPC_Plaineommunune.ZT <- as.owin(st_geometry(st_buffer(sf_com_PlaineCommune, 500)))
+
+# Extraction des coordonnées spatiales
+coordinates <- st_coordinates(sf_DVF_PlaineCommune)
+
+# pour créer un objet ppp (format spatstat) à l'échelle de Plaine Commune et y intégrer dedans l'emprise et les valeurs à lisser (prix moyen au m²)
+sf_DVF_PlaineCommune.ppp <- ppp(x = coordinates[, 1], y = coordinates[, 2], window = EmprisePPC_Plaineommunune.ZT, marks = sf_DVF_PlaineCommune$prixm2)
+
+# pour calculer la surface lissée (rayon lissage : 0,5 km et résolution spatiale de l'image : 0,5 ha) --> calcul long
+cartelissee_PlaineCommune <- Smooth(sf_DVF_PlaineCommune.ppp, sigma = 500, eps = sqrt(100))
+
+# Conversion de la surface lissée au format raster
+cartelissee.raster_PlaineCommune <- rast(cartelissee_PlaineCommune)
+crs(cartelissee.raster_PlaineCommune) <- st_crs(sf_com)$srid
+
+# découpage de la surface lissée sur l'emprise Paris et petite couronne
+cartelissee.raster_PlaineCommune <- mask(cartelissee.raster_PlaineCommune, sf_com_PlaineCommune) 
+
+# Paramétrage des marges de la fenêtre pour maximiser l'emprise de la carte
+par(mar = c(0, 0, 1.2, 2))
+
+# pour afficher la surface lissée et définir l'habillage de la carte
+# Calcul des seuils
+bks <- unique(mf_get_breaks(values(cartelissee.raster_PlaineCommune), breaks = "q6"))
+
+# Création d'une palette de couleurs (double gradation harmonique)
+cols <- c("#2a9c4e", "#77c35c", "#c4e687", "#ffffc0", "#fec981", "#dc292c")
+
+# Affichage des communes en arrière-plan et centrage sur la zone d'étude
+plot(st_geometry(sf_com), lwd = 0.1, col = "grey95", border = "black", bg = "#B5D0D0", xlim = c(st_bbox(sf_com_PlaineCommune)[1], st_bbox(sf_com_PlaineCommune)[3]), ylim = c(st_bbox(sf_com_PlaineCommune)[2], st_bbox(sf_com_PlaineCommune)[4]))
+
+# Affichage de la carte lissée et du contour des IRIS
+plot(cartelissee.raster_PlaineCommune, breaks = bks, col = cols, add = T, legend = F)
+
+# Affichage des contours des départements avec centrage sur la zone d'étude
+plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(st_bbox(sf_com_PlaineCommune)[1], st_bbox(sf_com_PlaineCommune)[3]), ylim = c(st_bbox(sf_com_PlaineCommune)[2], st_bbox(sf_com_PlaineCommune)[4]), add= TRUE) 
+
+# Affichage de la légende
+mf_legend(type = "choro",
+          pos = "bottomleft",
+          title = "Prix moyen \nau m²",
+          val = bks,
+          no_data = FALSE,
+          val_rnd = -1,
+          pal = cols,
+          size = 0.7)
+
+# Habillage de la carte
+mf_title("Prix moyen au m² de l'immobilier dans Plaine Commune (2014-2024)", cex = 0.8, tab = TRUE, fg = "white", bg = "black", line = 1, pos = "left")
+
+mf_arrow(adj = c(1,-3))
+mf_scale()
+
+mf_credits(txt = "         Sources : IGN, DGFip - Rayon : 500 m\n         résolution : 100 m² - A partir des mutations", cex = 0.4, pos = 'rightbottom')
+
+# Ajouter les étiquettes des communes
+mf_label(sf_com_PlaineCommune, var = "nom_officiel", halo = TRUE, bg = "white", r = 0.05, cex = 0.7, pos = 3, font = 4, offset = 0)
+```
+
+## Exploration appartements par année
+
+```{r synthese indicateurs immo par année à Plaine Commune}
+hist(sf_DVF_PlaineCommune$prixm2[sf_DVF_PlaineCommune$type == "Appartement"], breaks = 200, main = "Distribution prix/m2 appartements à Plaine Commune (2014-24)")
+
+RecapDVF_PlaineCommune <- as.data.frame(sf_DVF_PlaineCommune) %>%
+  filter(type == "Appartement") %>%
+  group_by(annee) %>%
+  summarise(
+    nb_mutations = n(),
+    prixm2_moyen = mean(prixm2, na.rm = TRUE))
+
+print(RecapDVF_PlaineCommune)
+
+plot(RecapDVF_PlaineCommune$annee,
+     RecapDVF_PlaineCommune$prixm2_moyen,
+     xlab = "Année",
+     ylab = "Prix moyen au m²",
+     main = "Évolution du prix moyen au m² des appartements à Plaine Commune")
+```
+
+
+
+```{r prepa lissage}
+# pour ne garder que les mutations correspondant à des appartements dans Plaine Commune (dans un premier temps)
+MutationsAppt <- sf_DVF %>% filter(type == "Appartement")
+
+# pour créer une liste d'années, dans l'ordre
+MutationsAppt <- MutationsAppt[order(MutationsAppt$annee, decreasing = FALSE), ]
+ListAnnees <- seq(2015, 2024)
+
+# Création d'une palette de couleurs
+cols <- c("#fff7f3", "#fcbea5", "#fc9777", "#f14432", "#ad1016", "#67000d", "#300000")
+```
+
+
+
+## Série de cartes lissées montrant l'évolution des prix au m² des appartements calculés directement à partir des mutations dans Plaine Commune
+
+```{r carto evol prix Plaine Commune, message = FALSE, warning = FALSE}
+# Paramétrage des marges pour insérer le titre général et les titres de chaque carte
+par(oma = c(3.5,0,3,0)+0.1, mar = c(0, 0.5, 1.2, 0.5))
+
+# pour découper la fenêtre en 2 lignes et 3 colonnes (6 années)
+par(mfrow = c(2,5))
+
+# boucle pour produire et cartographier une surface lissée par année 
+for (i in ListAnnees){
+
+  # Recuperation des jeux de données par année
+  fichier <- MutationsAppt[which(MutationsAppt$annee == i),]
+  
+  # pour récupérer les coordonnées des mutations
+  pts <- st_coordinates(st_geometry(fichier))
+  
+  # pour creer un objet ppp (format spatstat) et y integrer dedans l'emprise et les valeurs a lisser (prix au m²)
+  fichier.ppp <- ppp(pts[,1], pts[,2], window = EmprisePPC_Plaineommunune.ZT, marks = fichier$prixm2)
+  
+  # pour calculer la surface lissee (rayon lissage : 500 m et resolution spatiale de l'image : 100m²)
+  cartelissee <- Smooth(fichier.ppp, sigma = 500, eps = sqrt(100))
+  
+  # Conversion de la surface lissée au format raster
+  cartelissee.raster <- rast(cartelissee)
+  crs(cartelissee.raster) <- st_crs(sf_com_PlaineCommune)$srid # pour spécifier un SCR à l'objet raster
+  cartelissee.raster <- mask(cartelissee.raster, sf_com_PlaineCommune) # découpage sur emprise Plaine Commune
+  
+  # Définition manuelle des seuils
+  bks <- c(min(values(cartelissee.raster), na.rm = TRUE), 2800, 3500, 4000, 4500, 5000, 6000, max(values(cartelissee.raster), na.rm = TRUE))
+  
+  # reclassification de la surface lissée
+  cartelissee.reclass <- classify(cartelissee.raster, rcl = bks)
+  
+  # vectorisation de la surface reclassée
+  cartelissee.vecteur <- st_as_sf(as.polygons(cartelissee.reclass))
+  
+  # trier les valeurs
+  cartelissee.vecteur <- cartelissee.vecteur[order(cartelissee.vecteur$lyr.1, decreasing = FALSE), ]
+  
+  # Tracer les communes en arrière-plan
+  bbox_lisse <- st_bbox(cartelissee.vecteur)  # calcul emprise de la carte lissée
+  
+  plot(
+  st_geometry(sf_com),
+  lwd = 0.1,
+  col = "grey95",
+  border = "black",
+  bg = "#B5D0D0",
+  xlim = c(bbox_lisse["xmin"], bbox_lisse["xmax"]),
+  ylim = c(bbox_lisse["ymin"], bbox_lisse["ymax"])
+)
+ 
+  # Tracer la carte lissée
+  plot(st_geometry(sf_com_PlaineCommune), border = "black", bg = "grey90", add = TRUE)
+  
+  mf_map(
+    x = cartelissee.vecteur,
+    var = "lyr.1",
+    type = "typo",
+    pal = cols,
+    border = NA,
+    lwd = 0.1,
+    leg_pos = NA,
+    add = TRUE
+  )
+  
+  # Affichage des contours des départements avec centrage sur la zone d'étude
+  plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(bbox_lisse["xmin"], bbox_lisse["xmax"]), ylim = c(bbox_lisse["ymin"], bbox_lisse["ymax"]), add= TRUE) 
+  
+  title(main = paste ("", i, sep = ""))
+
+}
+
+mf_scale(
+  lwd = 1.5,
+  cex = 0.6,
+  pos = "bottomright",
+  scale_units = "m"
+)
+
+mf_arrow(pos = "topleft", adj = c(1,-3))
+
+# Pour afficher le titre principal et la source
+mtext("Prix moyen en euros au m² des appartements vendus dans Plaine Commune entre 2015 et 2024", 
+      cex = 0.8, col = "black", side = 3, line = 1, adj = 0.5, outer = TRUE)
+
+
+
+mtext("F. Demoraes, B. Mericskay, adapté par Charlotte Le Mogne - Sources : IGN et DGFip - Rayon de lissage : 500 m et résolution : 100 m²", 
+      side = 1, line = 1, adj = 0.02, cex = 0.4, outer = TRUE)
+mtext(" Packages : mapsf, spatstat, terra", 
+      side = 1, line = 1.5, adj = 0.01, cex = 0.4, outer = TRUE)
+
+# Affichage de la légende (dans une nouvelle fenêtre graphique)
+op <- par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+
+plot.new()
+
+# Affichage de la légende
+mf_legend(
+  type = 'choro',
+  pos = "bottomright",
+  val = bks, 
+  pal = cols,
+  title = "",
+  val_cex = 0.5,
+  size = 0.7,
+  no_data = FALSE,
+  box_border = "white",
+  box_cex = c(1, 3),
+  horiz = TRUE
+)
+
+par(op)
+```
+
+# Lissage spatial du nombre de smic horaire au m² des appartements entre 2014 et 2024 : zoom sur l'EPCI de Plaine Commune
+
+## Calcul du nombre de smic horaire par m2 des appartements
+
+```{r calcul nombre de smic horaire par m2}
+sf_DVF_PlaineCommune <- sf_DVF_PlaineCommune %>%
+  left_join(df_smic, by = "annee") %>%
+  mutate(nb_smic = prixm2 / smic)
+```
+
+
+## Exploration des prixm2 par rapport au smic des appartements
+
+```{r synthese indicateurs immo et smic par année à Plaine Commune}
+summary(sf_DVF_PlaineCommune$nb_smic)
+
+hist(sf_DVF_PlaineCommune$nb_smic, breaks = 100, main = "Distribution du nombre d'heures de smic au m2 \n à Plaine Commune (2014-24)")
+
+RecapDVF_PlaineCommune_smic <- as.data.frame(sf_DVF_PlaineCommune) %>%
+  filter(type == "Appartement") %>%
+  group_by(annee) %>%
+  summarise(
+    nb_mutations = n(),
+    nb_smic_moyen = mean(nb_smic, na.rm = TRUE))
+print(RecapDVF_PlaineCommune_smic)
+
+plot(RecapDVF_PlaineCommune_smic$annee,
+     RecapDVF_PlaineCommune_smic$nb_smic_moyen,
+     xlab = "Année",
+     ylab = "Nombre d'heures de smic par m2",
+     main = "Évolution du prix du rapport smic-prix au m2 à Plaine Commune")
+```
+## Série de cartes lissées montrant l'évolution du nombre de smic horaire au m² des appartements calculés directement à partir des mutations dans Plaine Commune
+
+```{r carto evol prix smic Plaine Commune, message = FALSE, warning = FALSE}
+# Paramétrage des marges pour insérer le titre général et les titres de chaque carte
+par(oma = c(3.5,0,3,0)+0.1, mar = c(0, 0.5, 1.2, 0.5))
+
+# pour découper la fenêtre en 2 lignes et 3 colonnes (6 années)
+par(mfrow = c(2,5))
+
+# boucle pour produire et cartographier une surface lissée par année 
+for (i in ListAnnees){
+
+  # Recuperation des jeux de données par année
+  fichier <- sf_DVF_PlaineCommune[which(sf_DVF_PlaineCommune$annee == i),]
+  
+  # pour récupérer les coordonnées des mutations
+  pts <- st_coordinates(st_geometry(fichier))
+  
+  # pour creer un objet ppp (format spatstat) et y integrer dedans l'emprise et les valeurs a lisser (prix au m²)
+  fichier.ppp <- ppp(pts[,1], pts[,2], window = EmprisePPC_Plaineommunune.ZT, marks = fichier$nb_smic)
+  
+  # pour calculer la surface lissee (rayon lissage : 500 m et resolution spatiale de l'image : 100m²)
+  cartelissee <- Smooth(fichier.ppp, sigma = 500, eps = sqrt(100))
+  
+  # Conversion de la surface lissée au format raster
+  cartelissee.raster <- rast(cartelissee)
+  crs(cartelissee.raster) <- st_crs(sf_DVF_PlaineCommune)$srid # pour spécifier un SCR à l'objet raster
+  cartelissee.raster <- mask(cartelissee.raster, sf_com_PlaineCommune) # découpage sur emprise Plaine Commune
+  
+  # Définition manuelle des seuils
+  bks <- c(min(values(cartelissee.raster), na.rm = TRUE), 250, 300, 350, 400, 450, 500, max(values(cartelissee.raster), na.rm = TRUE))
+  
+  # reclassification de la surface lissée
+  cartelissee.reclass <- classify(cartelissee.raster, rcl = bks)
+  
+  # vectorisation de la surface reclassée
+  cartelissee.vecteur <- st_as_sf(as.polygons(cartelissee.reclass))
+  
+  # trier les valeurs
+  cartelissee.vecteur <- cartelissee.vecteur[order(cartelissee.vecteur$lyr.1, decreasing = FALSE), ]
+  
+  # Tracer les communes en arrière-plan
+  bbox_lisse <- st_bbox(cartelissee.vecteur)  # calcul emprise de la carte lissée
+  
+  plot(
+  st_geometry(sf_com),
+  lwd = 0.1,
+  col = "grey95",
+  border = "black",
+  bg = "#B5D0D0",
+  xlim = c(bbox_lisse["xmin"], bbox_lisse["xmax"]),
+  ylim = c(bbox_lisse["ymin"], bbox_lisse["ymax"])
+)
+ 
+  # Tracer la carte lissée
+  plot(st_geometry(sf_com_PlaineCommune), border = "black", bg = "grey90", add = TRUE)
+  
+  mf_map(
+    x = cartelissee.vecteur,
+    var = "lyr.1",
+    type = "typo",
+    pal = cols,
+    border = NA,
+    lwd = 0.1,
+    leg_pos = NA,
+    add = TRUE
+  )
+  
+  # Affichage des contours des départements avec centrage sur la zone d'étude
+  plot(st_geometry(sf_dep), lwd = 1, col = NA, border = "black", bg = NA, xlim = c(bbox_lisse["xmin"], bbox_lisse["xmax"]), ylim = c(bbox_lisse["ymin"], bbox_lisse["ymax"]), add= TRUE) 
+  
+  title(main = paste ("", i, sep = ""))
+
+}
+
+mf_scale(
+  lwd = 1.5,
+  cex = 0.6,
+  pos = "bottomright",
+  scale_units = "m")
+
+mf_arrow(pos = "topleft", adj = c(1,-3))
+
+# Pour afficher le titre principal et la source
+mtext("Lissage du nombre de smic horaire au m² des appartements vendus dans Plaine Commune entre 2015 et 2024", 
+      cex = 0.8, col = "black", side = 3, line = 1, adj = 0.5, outer = TRUE)
+
+
+
+mtext("F. Demoraes, B. Mericskay, adapté par Charlotte Le Mogne - Sources : IGN et DGFip - Rayon de lissage : 500 m et résolution : 100 m²", 
+      side = 1, line = 1, adj = 0.02, cex = 0.4, outer = TRUE)
+mtext(" Packages : mapsf, spatstat, terra", 
+      side = 1, line = 1.5, adj = 0.01, cex = 0.4, outer = TRUE)
+
+# Affichage de la légende (dans une nouvelle fenêtre graphique)
+op <- par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+
+plot.new()
+
+# Affichage de la légende
+mf_legend(
+  type = 'choro',
+  pos = "bottomright",
+  val = bks, 
+  pal = cols,
+  title = "",
+  val_cex = 0.5,
+  size = 0.7,
+  no_data = FALSE,
+  box_border = "white",
+  box_cex = c(1, 3),
+  horiz = TRUE
+)
+
+par(op)
+```
